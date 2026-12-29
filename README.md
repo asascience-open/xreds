@@ -2,6 +2,8 @@
 
 XArray Environmental Data Services
 
+The standalone [XREDS MCP server](mcp/README.md) provides read-only variable discovery and point time series over stdio and Streamable HTTP.
+
 ## Running Locally
 
 ### Installing dependencies
