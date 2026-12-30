@@ -1,6 +1,12 @@
 # XREDS MCP server
 
-The standalone server exposes two read-only MCP tools over stdio and Streamable HTTP. It uses the deployed XREDS API and the IOOS Standard Knowledge Python library. To try another Xpublish deployment, set `XREDS_BASE_URL` to its API root. The deployment must expose the dataset listing, Xarray dictionary metadata, and WMS point-series routes. [Live API docs](https://cloud.data.ioos.us/xreds/docs) · [OpenAPI schema](https://cloud.data.ioos.us/xreds/xreds.json) · [IOOS Standard Knowledge](https://github.com/ioos/standard_knowledge/)
+The standalone server exposes three read-only MCP tools over stdio and Streamable HTTP. It uses the XREDS API and the IOOS Standard Knowledge Python library. The upstream API must expose the dataset listing, Xarray dictionary metadata, and WMS point-series routes. Discovery uses WMS layer details and the XREDS time-range endpoint when available. [Live API docs](https://cloud.data.ioos.us/xreds/docs) · [OpenAPI schema](https://cloud.data.ioos.us/xreds/xreds.json) · [IOOS Standard Knowledge](https://github.com/ioos/standard_knowledge/)
+
+The server uses the first nonempty backend setting in this order.
+
+1. `XREDS_BASE_URL` overrides the backend for a specific deployment. Use the full API root, including any ingress prefix such as `/xreds`.
+2. `XREDS_DEFAULT_BASE_URL` supplies the distribution's default. The Kubernetes manifests use `http://xreds-service:8090` and Docker Compose uses `http://xreds:8090`.
+3. Standalone launches fall back to `https://cloud.data.ioos.us/xreds`.
 
 ## Launch over stdio
 
@@ -12,7 +18,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python server.py
 ```
 
-Most stdio clients launch the process themselves. Replace both paths with the absolute path to this checkout.
+Most stdio clients launch the process themselves. Replace both paths with the absolute path to this checkout. The example uses an XREDS process running locally on port 8090. Omit `env` to use the standalone backend default.
 
 ```json
 {
@@ -21,7 +27,7 @@ Most stdio clients launch the process themselves. Replace both paths with the ab
       "command": "/absolute/path/to/xreds/mcp/.venv/bin/python",
       "args": ["/absolute/path/to/xreds/mcp/server.py"],
       "env": {
-        "XREDS_BASE_URL": "https://cloud.data.ioos.us/xreds"
+        "XREDS_BASE_URL": "http://127.0.0.1:8090"
       }
     }
   }
@@ -62,6 +68,14 @@ docker run --rm -p 127.0.0.1:8091:8091 xreds-mcp:local
 curl -fsS http://127.0.0.1:8091/healthz
 ```
 
+To run MCP with its local XREDS backend, use the root Compose file.
+
+```sh
+docker compose --profile mcp up --build -d
+```
+
+To use a remote backend with that Compose setup, set `XREDS_BASE_URL` in the shell or the root `.env` file. For `docker run`, pass it with `-e XREDS_BASE_URL` after exporting it.
+
 ### Kubernetes
 
 The manifests in [`k8s/`](k8s/) create the `xreds-mcp` Deployment and `xreds-mcp-service` ClusterIP Service. From the repository root, replace the image, namespace, and host below. Authenticate to your registry and select the desired Kubernetes context before running these commands. Use a unique tag or digest for each release.
@@ -82,7 +96,7 @@ kubectl set image --local -f mcp/k8s/deployment.yaml xreds-mcp="$mcp_image" -o y
 kubectl -n "$mcp_namespace" rollout status deployment/xreds-mcp
 ```
 
-The ConfigMap also accepts `XREDS_BASE_URL` and `XREDS_MCP_DATUM_FIELD`. For a station map, mount the JSON file and set `XREDS_MCP_STATION_MAP` to its mounted path. Restart the Deployment after changing its environment ConfigMap. If you deploy with Kustomize, use `mcp/k8s` as a base and set the `xreds-mcp` image in your overlay.
+When MCP and XREDS run in the same namespace, including on `nextgen-dev.ioos.us`, the MCP pod uses the `xreds-service` ClusterIP directly. The MCP ingress hostname can be configured independently of the backend. If XREDS runs elsewhere, set `XREDS_BASE_URL` in `xreds-mcp-config` to a reachable API root, for example `https://nextgen-dev.ioos.us/xreds` when that ingress serves XREDS. The ConfigMap also accepts `XREDS_MCP_DATUM_FIELD`. For a station map, mount the JSON file and set `XREDS_MCP_STATION_MAP` to its mounted path. Restart the Deployment after changing its environment ConfigMap. If you deploy with Kustomize, use `mcp/k8s` as a base and set the `xreds-mcp` image in your overlay.
 
 Test the service before wiring up ingress. Connect an MCP client to `http://127.0.0.1:8091/mcp` through this port forward.
 
@@ -107,6 +121,14 @@ Call `find_variables` with these arguments. Omit `dataset_id` to search the cata
 
 Results include dataset and native variable IDs, CF standard name, long name, units, dimensions, datum, and a ranking score. Use the native `variable_id` in retrieval calls. Standard Knowledge expands human terms, while exact native IDs and local long names can rank independently of the vocabulary. Free-text vocabulary matches are used when stronger matches are absent. Datum qualifiers are matched against explicit variable metadata. The server checks `vertical_datum` then falls back to the current `datum` attribute. Set `XREDS_MCP_DATUM_FIELD` to choose a different preferred field name.
 
+## Find datasets for a point and time window
+
+Use `find_datasets` to match a variable query against the catalog and check candidate datasets. `location` accepts a NOAA CO-OPS station ID string or a `{lat, lon}` object. Pass `start` and `end` or `relative_window`. You can restrict the search with `dataset_id`, require an explicit `datum`, or check a vertical selection with `vertical: "surface"` or a numeric `depth` in the model's native units.
+
+Each candidate lists native `variable_ids` with per-variable `available_time_range`, its metadata source, `requested_time_range`, `vertical_selections`, and `coverage_status`. Check `unavailable_metadata` and `metadata_error` on the variable and `unavailable_datasets` on the search result. A dataset-level time range provides the model's time bounds when layer timestamps are unavailable. Its availability at an individual point remains unknown until sampled.
+
+Discovery checks advertised bounds and time or level metadata. When an advertised time falls within the window, it probes the newest such time for each viable layer. `sample_confirmed` means that probe returned a value. Use `get_point_series` to check the full window. `partial` means the probe returned a value and the window extends beyond the advertised time range. `uncovered` gives a known reason such as `out_of_domain`, `no_samples_in_window`, or `unsupported_vertical`. `unknown` includes an empty probe inside the advertised bounds or missing metadata. Candidate datasets are ordered by their best variable's coverage status, then by variable match order.
+
 ## Retrieve a point series
 
 Call `get_point_series` with these arguments. The example records the verified window. SSCOFS has a rolling archive, so check the live time range before reusing the example.
@@ -125,7 +147,11 @@ curl -fsS https://cloud.data.ioos.us/xreds/datasets/sscofs_zarr3/subset_support/
 }
 ```
 
-Use ISO 8601 timestamps with a UTC offset. Each variable's `values` array aligns with the shared `timestamps` array. Source timestamps and null values are preserved. HTTP 200 with zero timestamps returns `status: "empty"` and empty arrays. Unsupported selections, malformed CoverageJSON, and HTTP failures produce MCP tool errors. XREDS can return an empty series for either a point outside the mesh or a window with no samples. Run or publication metadata is included when exposed. Dataset-wide metadata applies to the dataset snapshot as a whole.
+Use ISO 8601 timestamps with a UTC offset. The result reports `requested_time_range` and `returned_time_range` in UTC. The returned range is `null` when there are no timestamps. Each variable's `values` array aligns with the shared `timestamps` array. Source timestamps and null values are preserved for samples within the inclusive request.
+
+An empty result has `status: "empty"`. The `reason` is `out_of_domain` if WMS reports it or the point is outside the advertised layer bounds. It is `no_samples_in_window` when the advertised model times rule out samples. Use `unknown` when the backend cannot distinguish the cause. `status: "partial"` and `reason: "partial_coverage"` indicate a window extending outside advertised time bounds, missing advertised timestamps, null values, or a partial result reported by WMS. Successful results without evidence of missing coverage have `status: "ok"` and a `null` reason. Unsupported selections, malformed CoverageJSON, and HTTP failures produce MCP tool errors. Run or publication metadata is included when exposed. Dataset-wide metadata applies to the dataset snapshot as a whole.
+
+Both tools accept `"relative_window": {"hours": 24, "end_at": "now"}` for the 24 hours ending at the current UTC time. Use `"end_at": "latest"` to end at the newest advertised time for the selected model layer or layers, with dataset-wide time metadata as a fallback. Discovery resolves `latest` separately per candidate layer. Omit `start` and `end` for a relative request. A 24-hour window includes both endpoints and may contain 25 hourly samples.
 
 The client calls WMS `GetTimeseries` in `EPSG:4326` with a longitude-first bounding box extending 0.001° from the target in each direction. It samples `x=1,y=1` on a `3×3` grid and passes the variable IDs as `query_layers` and the interval as `time=start/end`.
 
@@ -139,9 +165,26 @@ Use a seven-digit string such as `"9447130"` as `location` to resolve a NOAA CO-
 }
 ```
 
-The result gives the gauge's `requested_coordinates` and WMS `sampled_coordinates`. The CoverageJSON axes report the WMS query point. A configured mapping also returns `gauge_distance_m`, the great-circle distance from the gauge to the reported sampling point.
+The result separates `requested_coordinates` from `wms_query_coordinates` and says whether a configured station mapping was used in `station_mapping_used`. `wms_reported_coordinates` contains the returned CoverageJSON coordinates and is also available under the existing `sampled_coordinates` name. A configured mapping also returns `gauge_distance_m`, the great-circle distance from the gauge to the WMS-reported point. When WMS provides `mesh_node` or `interpolation_method`, the result includes them. Missing values appear as `null`.
 
-For a vertical variable, `depth` sends a single WMS `elevation` in the layer's native vertical units, with the layer's sign convention. The client checks available levels using WMS `GetMetadata` and returns the selected vertical coordinate and its reference when WMS includes them. SSCOFS `temp` uses negative sigma, a dimensionless vertical coordinate. Use `"variables": ["temp"]` and `"depth": -0.05` in the example to sample below the default surface layer. WMS selected the nearest model level in the live check.
+Use `"vertical": "surface"` to explicitly select the advertised shallowest model level using its vertical direction. A layer with no vertical axis accepts surface selection and reports a `null` level. For a vertical variable, `depth` sends a single WMS `elevation` in the layer's native vertical units and sign convention. The result includes the actual selected level and its vertical reference when available. SSCOFS `temp` uses negative sigma, a dimensionless vertical coordinate. For example, `"depth": -0.05` selects the closest model level, below the surface. Request layers with different surface levels separately.
+
+### Seattle and Tacoma surface temperature
+
+Call `find_datasets` with the following arguments, then repeat with Tacoma (`9446484`). This fixed window was verified against the live rolling archive. Use a relative window or check the current time range to reproduce it with newer data.
+
+```json
+{
+  "query": "sea water temperature",
+  "dataset_id": "sscofs_zarr3",
+  "location": "9447130",
+  "start": "2026-12-28T12:00:00Z",
+  "end": "2026-12-29T11:00:00Z",
+  "vertical": "surface"
+}
+```
+
+For each station, call `get_point_series` with the same dataset, location, window and vertical selection. Replace `query` with `"variables": ["temp"]`. At the Seattle gauge, discovery returned `unknown` and retrieval returned zero samples with `reason: "unknown"`. The point was within the advertised bounding box and WMS supplied no mesh-domain diagnostic. At Tacoma, discovery confirmed a sample and retrieval returned 24 hourly samples at approximately −0.01581 sigma. The checks used the gauge coordinates directly and WMS reported no mesh node or interpolation method. Use a vetted station map if a nearby model sampling point is appropriate to your analysis.
 
 ## Verification
 

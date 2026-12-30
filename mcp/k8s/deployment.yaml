@@ -27,6 +27,9 @@ spec:
           ports:
             - name: http
               containerPort: 8091
+          env:
+            - name: XREDS_DEFAULT_BASE_URL
+              value: http://xreds-service:8090
           envFrom:
             - configMapRef:
                 name: xreds-mcp-config

@@ -37,26 +37,28 @@ def normalize(value: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", value.casefold()))
 
 
+def canonical_datum(value: str) -> str:
+    datum = normalize(value)
+    return DATUM_CODES.get(datum, datum)
+
+
 def split_query(query: str) -> tuple[str, str | None]:
     query = query.strip()
     explicit = re.search(r"\s+(?:in\s+)?datum(?:\s*[:=]\s*|\s+)(.+)$", query, re.IGNORECASE)
     if explicit:
-        datum = normalize(explicit[1])
-        return query[:explicit.start()].strip(), DATUM_CODES.get(datum, datum)
+        return query[:explicit.start()].strip(), canonical_datum(explicit[1])
 
     # Keep underscore-separated native and CF identifiers intact.
     qualifier = DATUM_QUALIFIER.search(query)
     if qualifier and qualifier.start() > 0:
-        datum = normalize(qualifier["name"])
-        return query[:qualifier.start()].strip(), DATUM_CODES[datum]
+        return query[:qualifier.start()].strip(), canonical_datum(qualifier["name"])
     return query, None
 
 
 def datum_matches(value: str | None, qualifier: str) -> bool:
     if not value:
         return False
-    datum = normalize(value)
-    return DATUM_CODES.get(datum, datum) == qualifier
+    return canonical_datum(value) == qualifier
 
 
 @lru_cache(maxsize=1)

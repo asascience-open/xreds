@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /opt/xreds-mcp
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY server.py client.py discovery.py ./
+COPY server.py client.py discovery.py selection.py ./
 
 USER 10001:10001
 EXPOSE 8091

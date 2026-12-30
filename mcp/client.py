@@ -1,41 +1,26 @@
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
-
-from discovery import FREE_TEXT_SCORE, candidate_standards, datum_matches, match_score, normalize, split_query
+from discovery import FREE_TEXT_SCORE, candidate_standards, canonical_datum, datum_matches, match_score, normalize, split_query
+from selection import (
+    Coordinates, RelativeWindow, SelectionError, TimeRange, Vertical, instant, outside_bounds,
+    relative_bounds, resolve_window, supports_depth, time_range_json, utc_string, vertical_options,
+)
 
 
 DEFAULT_BASE_URL = "https://cloud.data.ioos.us/xreds"
 COOPS_STATIONS = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations"
-
-
-class SelectionError(ValueError):
-    """The selected data could not be retrieved or interpreted."""
-
-
-class Coordinates(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    lat: float = Field(ge=-90, le=90)
-    lon: float = Field(ge=-180, le=180)
+COVERAGE_ORDER = {"sample_confirmed": 0, "partial": 1, "unknown": 2, "uncovered": 3}
 
 
 def dataset_path(dataset_id: str) -> str:
     if not dataset_id.strip() or dataset_id in (".", "..") or "/" in dataset_id or "\\" in dataset_id:
         raise SelectionError("Use an exact dataset ID from GET /datasets.")
     return f"datasets/{quote(dataset_id, safe='')}"
-
-
-def instant(value: str) -> datetime:
-    pattern = r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})"
-    if not re.fullmatch(pattern, value):
-        raise ValueError("Expected an ISO 8601 timestamp with a UTC offset.")
-    return datetime.fromisoformat(value)
 
 
 def distance_m(start: Coordinates, end: Coordinates) -> float:
@@ -61,6 +46,59 @@ def run_metadata(data: dict) -> dict:
             ):
                 metadata[key] = value
     return metadata
+
+
+def validate_vertical(depth: float | None, vertical: Vertical | None) -> None:
+    if depth is not None and vertical is not None:
+        raise SelectionError("Supply either depth or vertical.")
+    if depth is not None and not math.isfinite(depth):
+        raise SelectionError("Use a finite numeric elevation in the dataset's native vertical units.")
+
+
+def advertised_range(times: list[datetime] | None, fallback: TimeRange | None) -> TimeRange | None:
+    if times is None:
+        return fallback
+    return (times[0], times[-1]) if times else None
+
+
+def no_samples(window: TimeRange, times: list[datetime] | None, bounds: TimeRange | None) -> bool:
+    start, end = window
+    if times is not None:
+        return not any(start <= sample <= end for sample in times)
+    return bounds is not None and (end < bounds[0] or start > bounds[1])
+
+
+def series_status(response: dict, actual: list[datetime], window: TimeRange, layers: dict,
+                  available: dict, target: Coordinates) -> tuple[str, str | None]:
+    backend_reason = response["backend_reason"]
+    if not actual:
+        if all(outside_bounds(layer["details"], target) is True for layer in layers.values()):
+            return "empty", "out_of_domain"
+        if backend_reason in ("out_of_domain", "no_samples_in_window"):
+            return "empty", backend_reason
+        if all(no_samples(window, layer["times"], available[name]) for name, layer in layers.items()):
+            return "empty", "no_samples_in_window"
+        return "empty", "unknown"
+
+    start, end = window
+    for name, layer in layers.items():
+        values = response["series"][name]["values"]
+        bounds = available[name]
+        if (bounds is not None and (start < bounds[0] or end > bounds[1])) or None in values:
+            return "partial", "partial_coverage"
+        times = layer["times"]
+        if times is not None and {time for time in times if start <= time <= end}.difference(actual):
+            return "partial", "partial_coverage"
+    if backend_reason == "partial_coverage":
+        return "partial", backend_reason
+    return "ok", None
+
+
+def coverage_field(coverage: dict, name: str):
+    for source in (coverage.get("metadata"), coverage.get("domain"), coverage):
+        if isinstance(source, dict) and source.get(name) is not None:
+            return source[name]
+    return None
 
 
 class XredsClient:
@@ -121,7 +159,17 @@ class XredsClient:
         }
 
     def find_variables(self, query: str, dataset_id: str | None = None) -> dict:
-        term, datum = split_query(query)
+        return self._find_variables(query, dataset_id)
+
+    def _find_variables(
+        self, query: str, dataset_id: str | None, datum: str | None = None, *, report_unavailable: bool = False,
+    ) -> dict:
+        term, query_datum = split_query(query)
+        if datum is not None:
+            datum = canonical_datum(datum)
+            if not datum or (query_datum and datum != query_datum):
+                raise SelectionError("Supply one valid datum qualifier.")
+        datum = datum or query_datum
         term = normalize(term)
         if not term:
             raise SelectionError("Enter a native variable ID, a CF standard name, or a description.")
@@ -146,7 +194,7 @@ class XredsClient:
                     result.append({**variable, "score": score})
             return result
 
-        if dataset_id is not None:
+        if dataset_id is not None and not report_unavailable:
             matches = discover(dataset_id)
         else:
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -156,7 +204,7 @@ class XredsClient:
                         matches.extend(job.result())
                     except SelectionError as exc:
                         unavailable[identifier] = str(exc)
-            if unavailable and len(unavailable) == len(jobs):
+            if not report_unavailable and unavailable and len(unavailable) == len(jobs):
                 first = next(iter(unavailable.values()))
                 raise SelectionError(f"XREDS variable metadata was unavailable for every dataset. {first}")
 
@@ -176,52 +224,198 @@ class XredsClient:
         except (KeyError, TypeError, ValueError, StopIteration) as exc:
             raise SelectionError(f"NOAA CO-OPS did not provide coordinates for station {station_id}.") from exc
 
-    def _check_depth(self, wms: str, variables: list[str], depth: float) -> None:
-        has_elevation = False
-        for variable in variables:
+    def _query_point(self, dataset_id: str, requested: Coordinates, station_id: str | None) -> tuple[Coordinates, bool]:
+        mapped = self.station_points.get(dataset_id, {}).get(station_id)
+        return (mapped, True) if mapped is not None else (requested, False)
+
+    def _layer_info(self, wms: str, variable: str) -> dict:
+        try:
             details = self._get(wms, {
                 "service": "WMS", "version": "1.3.0", "request": "GetMetadata",
                 "item": "layerDetails", "layerName": variable,
             })
             if not isinstance(details, dict) or details.get("layerName") != variable:
                 raise SelectionError(f"XREDS did not provide layer details for {variable}.")
-            levels = details.get("elevation") or []
-            if not levels:
+        except SelectionError as exc:
+            return {"details": {}, "times": None, "vertical": None, "error": str(exc)}
+
+        advertised_times = details.get("timesteps")
+        try:
+            times = sorted({instant(value) for value in advertised_times}) if isinstance(advertised_times, list) else None
+        except (TypeError, ValueError, OverflowError):
+            times = None
+        return {"details": details, "times": times, "vertical": vertical_options(details), "error": None}
+
+    def _dataset_time_range(self, path: str) -> TimeRange | None:
+        try:
+            payload = self._get(f"{path}/subset_support/time_range")
+            first, last = instant(payload["min_time"]), instant(payload["max_time"])
+            return (first, last) if first <= last else None
+        except (SelectionError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _selected_elevation(self, layers: dict, depth: float | None, vertical: Vertical | None) -> float | None:
+        if depth is None and vertical is None:
+            return None
+
+        elevations = set()
+        for variable, layer in layers.items():
+            options = layer["vertical"]
+            if options is None:
+                raise SelectionError(f"Vertical metadata is unavailable for {variable}. {layer['error'] or ''}".strip())
+            if not options["levels"]:
                 continue
-            has_elevation = True
-            try:
-                bounds = [float(level) for level in levels]
-                if not all(map(math.isfinite, bounds)):
-                    raise ValueError()
-            except (TypeError, ValueError) as exc:
-                raise SelectionError(f"XREDS returned invalid elevation levels for {variable}.") from exc
-            low, high = min(bounds), max(bounds)
-            units = details.get("elevation_units") or "native vertical units"
-            if units == "sigma" and -1 <= low <= high <= 0:
-                low, high = -1, 0
-            if not low <= depth <= high:
-                raise SelectionError(f"Elevation {depth} is outside the range for {variable} ({low} to {high} {units}).")
-        if not has_elevation:
+            if vertical == "surface":
+                if options["surface"] is None:
+                    raise SelectionError(f"The vertical direction for {variable} is unavailable.")
+                elevations.add(options["surface"])
+            elif not supports_depth(options, depth):
+                raise SelectionError(f"Elevation {depth} is outside the supported range for {variable}.")
+            else:
+                elevations.add(depth)
+        if not elevations and depth is not None:
             raise SelectionError("XREDS does not advertise an elevation axis for the selected variables.")
+        if len(elevations) > 1:
+            raise SelectionError("The variables have different surface levels. Request them separately.")
+        return next(iter(elevations), None)
+
+    def find_datasets(
+        self,
+        query: str,
+        location: str | Coordinates,
+        start: str | None = None,
+        end: str | None = None,
+        depth: float | None = None,
+        *,
+        vertical: Vertical | None = None,
+        datum: str | None = None,
+        relative_window: RelativeWindow | None = None,
+        dataset_id: str | None = None,
+    ) -> dict:
+        window = resolve_window(start, end, relative_window, datetime.now(UTC))
+        validate_vertical(depth, vertical)
+        station_id = location if isinstance(location, str) else None
+        requested = self._station_location(station_id) if station_id is not None else location
+        discovery = self._find_variables(query, dataset_id, datum, report_unavailable=True)
+        grouped = {}
+        for match in discovery["matches"]:
+            grouped.setdefault(match["dataset_id"], []).append(match)
+
+        def candidate(item):
+            identifier, matches = item
+            target, mapped = self._query_point(identifier, requested, station_id)
+            path = dataset_path(identifier)
+            wms = f"{path}/wms/"
+            layers = {match["variable_id"]: self._layer_info(wms, match["variable_id"]) for match in matches}
+            fallback = self._dataset_time_range(path) if any(layer["times"] is None for layer in layers.values()) else None
+            variables = [
+                self._dataset_variable(wms, match, layers[match["variable_id"]], target, window,
+                                       relative_window, fallback, depth, vertical)
+                for match in matches
+            ]
+            best = min((variable["coverage_status"] for variable in variables), key=COVERAGE_ORDER.__getitem__)
+            return {
+                "dataset_id": identifier,
+                "variable_ids": [match["variable_id"] for match in matches],
+                "wms_query_coordinates": target.model_dump(),
+                "station_mapping_used": mapped,
+                "coverage_status": best,
+                "variables": variables,
+            }
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            datasets = list(pool.map(candidate, grouped.items()))
+        datasets.sort(key=lambda item: COVERAGE_ORDER[item["coverage_status"]])
+        return {
+            "station_id": station_id,
+            "requested_coordinates": requested.model_dump(),
+            "datum_qualifier": discovery["datum_qualifier"],
+            "requested_time_range": time_range_json(window),
+            "candidates": datasets,
+            "unavailable_datasets": discovery["unavailable_datasets"],
+        }
+
+    def _dataset_variable(
+        self, wms: str, match: dict, layer: dict, target: Coordinates, window: TimeRange | None,
+        relative_window: RelativeWindow | None, fallback: TimeRange | None, depth: float | None,
+        vertical: Vertical | None,
+    ) -> dict:
+        name = match["variable_id"]
+        times = layer["times"]
+        available = advertised_range(times, fallback)
+        if window is None and available is not None:
+            window = relative_bounds(relative_window, available[1])
+        outside = outside_bounds(layer["details"], target)
+        options = layer["vertical"]
+        unavailable = [
+            field for field, missing in (
+                ("spatial_bounds", outside is None), ("wms_timesteps", times is None),
+                ("available_time_range", available is None and times != []), ("vertical_selections", options is None),
+                ("surface_level", options is not None and bool(options["levels"]) and options["surface"] is None),
+            ) if missing
+        ]
+        result = {
+            **match,
+            "available_time_range": time_range_json(available),
+            "time_range_source": "wms_layer" if times is not None else "dataset" if fallback else None,
+            "requested_time_range": time_range_json(window),
+            "vertical_selections": options,
+            "spatial_bounds": layer["details"].get("bbox") if outside is not None else None,
+            "spatial_status": "unknown" if outside is None else "outside_bounds" if outside else "within_bounds",
+            "coverage_status": "unknown",
+            "reason": "unknown",
+            "unavailable_metadata": unavailable,
+        }
+        if layer["error"]:
+            result["metadata_error"] = layer["error"]
+        if outside:
+            return {**result, "coverage_status": "uncovered", "reason": "out_of_domain"}
+        if window is None:
+            return result
+        if no_samples(window, times, available):
+            return {**result, "coverage_status": "uncovered", "reason": "no_samples_in_window"}
+        if options is None and (depth is not None or vertical is not None):
+            return result
+        if vertical == "surface" and options["levels"] and options["surface"] is None:
+            return result
+        if depth is not None and (not options["levels"] or not supports_depth(options, depth)):
+            return {**result, "coverage_status": "uncovered", "reason": "unsupported_vertical"}
+
+        if not times:
+            return result
+        probe = next((value for value in reversed(times) if window[0] <= value <= window[1]), None)
+        if probe is None:
+            return result
+        elevation = self._selected_elevation({name: layer}, depth, vertical)
+        result["probe_time"] = utc_string(probe)
+        try:
+            response = self._point_series(wms, match["dataset_id"], {name: match}, target, (probe, probe), elevation)
+        except SelectionError as exc:
+            return {**result, "probe_error": str(exc)}
+        if any(value is not None for value in response["series"][name]["values"]):
+            if window[0] < available[0] or window[1] > available[1]:
+                return {**result, "coverage_status": "partial", "reason": "partial_coverage"}
+            return {**result, "coverage_status": "sample_confirmed", "reason": None}
+        if response["backend_reason"] == "out_of_domain":
+            return {**result, "coverage_status": "uncovered", "reason": "out_of_domain"}
+        return result
 
     def get_point_series(
         self,
         dataset_id: str,
         variables: list[str],
         location: str | Coordinates,
-        start: str,
-        end: str,
+        start: str | None = None,
+        end: str | None = None,
         depth: float | None = None,
+        *,
+        vertical: Vertical | None = None,
+        relative_window: RelativeWindow | None = None,
     ) -> dict:
-        try:
-            if instant(start) > instant(end):
-                raise ValueError()
-        except (TypeError, ValueError) as exc:
-            raise SelectionError("Use ISO 8601 timestamps with UTC offsets and start at or before end.") from exc
+        window = resolve_window(start, end, relative_window, datetime.now(UTC))
+        validate_vertical(depth, vertical)
         if not variables or len(variables) != len(set(variables)) or any("," in item for item in variables):
             raise SelectionError("Supply a nonempty list of distinct native variable IDs.")
-        if depth is not None and not math.isfinite(depth):
-            raise SelectionError("Use a finite numeric elevation in the dataset's native vertical units.")
 
         raw = self._dataset_dict(dataset_id)
         missing = [name for name in variables if name not in raw["data_vars"]]
@@ -230,9 +424,73 @@ class XredsClient:
 
         station_id = location if isinstance(location, str) else None
         requested = self._station_location(station_id) if station_id is not None else location
-        mapped = self.station_points.get(dataset_id, {}).get(station_id) if station_id is not None else None
-        target = mapped if mapped is not None else requested
-        wms = f"{dataset_path(dataset_id)}/wms/"
+        target, mapped = self._query_point(dataset_id, requested, station_id)
+        path = dataset_path(dataset_id)
+        wms = f"{path}/wms/"
+        layers = {name: self._layer_info(wms, name) for name in variables}
+        fallback = self._dataset_time_range(path) if any(layer["times"] is None for layer in layers.values()) else None
+        available = {name: advertised_range(layer["times"], fallback) for name, layer in layers.items()}
+        if window is None:
+            endpoints = [bounds[1] for bounds in available.values() if bounds is not None]
+            if not endpoints:
+                raise SelectionError(f"The latest model time is unavailable for {dataset_id}. Supply an explicit window.")
+            window = relative_bounds(relative_window, max(endpoints))
+
+        elevation = self._selected_elevation(layers, depth, vertical)
+        variable_metadata = {name: self._variable(dataset_id, name, raw["data_vars"][name]) for name in variables}
+        response = self._point_series(wms, dataset_id, variable_metadata, target, window, elevation)
+        timestamps = response["timestamps"]
+        actual = [instant(value) for value in timestamps]
+        status, reason = series_status(
+            response, actual, window, layers, available, target,
+        )
+        result = {
+            "status": status,
+            "reason": reason,
+            "dataset_id": dataset_id,
+            "variable_ids": variables,
+            "station_id": station_id,
+            "requested_coordinates": requested.model_dump(),
+            "wms_query_coordinates": target.model_dump(),
+            "station_mapping_used": mapped,
+            "sampled_coordinates": response["reported_coordinates"].model_dump(),
+            "wms_reported_coordinates": response["reported_coordinates"].model_dump(),
+            "mesh_node": response["mesh_node"],
+            "interpolation_method": response["interpolation_method"],
+            "requested_time_range": time_range_json(window),
+            "returned_time_range": time_range_json((min(actual), max(actual))) if actual else None,
+            "timestamps": timestamps,
+            "series": response["series"],
+        }
+        if mapped:
+            result["gauge_distance_m"] = distance_m(requested, response["reported_coordinates"])
+        if response["level"] is not None or depth is not None or vertical is not None:
+            reference = response["vertical_reference"]
+            if reference is None and elevation is not None:
+                options = [layer["vertical"] for layer in layers.values() if layer["vertical"] and layer["vertical"]["levels"]]
+                axes = {(option["units"], option["positive"]) for option in options}
+                if len(axes) == 1:
+                    units, direction = axes.pop()
+                    reference = {"units": units, "positive": direction} if units or direction else None
+            result["elevation"] = {
+                "requested": vertical or depth,
+                "sampled": response["level"],
+                "reference": reference,
+            }
+            if vertical is not None:
+                result["elevation"]["requested_model_level"] = elevation
+        metadata = {source: fields for source, fields in (
+            ("dataset", run_metadata(raw)), ("coverage", response["run_metadata"]),
+        ) if fields}
+        if metadata:
+            result["metadata"] = metadata
+        return result
+
+    def _point_series(
+        self, wms: str, dataset_id: str, variables: dict, target: Coordinates,
+        window: TimeRange, elevation: float | None,
+    ) -> dict:
+        start, end = map(utc_string, window)
         params = {
             "service": "WMS", "version": "1.3.0", "request": "GetTimeseries",
             "crs": "EPSG:4326",
@@ -242,9 +500,8 @@ class XredsClient:
             "width": 3, "height": 3, "x": 1, "y": 1,
             "query_layers": ",".join(variables), "time": f"{start}/{end}",
         }
-        if depth is not None:
-            self._check_depth(wms, variables, depth)
-            params["elevation"] = depth
+        if elevation is not None:
+            params["elevation"] = elevation
 
         coverage = self._get(wms, params)
         try:
@@ -255,15 +512,18 @@ class XredsClient:
             timestamps = axes["t"]["values"]
             if not isinstance(timestamps, list):
                 raise ValueError("Invalid time axis")
-            for timestamp in timestamps:
-                instant(timestamp)
+            # A single WMS instant can return the nearest sample outside the request.
+            included = [index for index, timestamp in enumerate(map(instant, timestamps))
+                        if window[0] <= timestamp <= window[1]]
             [lon], [lat] = axes["x"]["values"], axes["y"]["values"]
             sampled = Coordinates(lat=lat, lon=lon)
             vertical = axes.get("z", {}).get("values", [])
-            if not isinstance(vertical, list) or len(vertical) > 1 or (depth is not None and timestamps and not vertical):
+            if (not isinstance(vertical, list) or len(vertical) > 1
+                    or (elevation is not None and included and not vertical)
+                    or any(not isinstance(level, (int, float)) or not math.isfinite(level) for level in vertical)):
                 raise ValueError("Expected a single elevation")
             series = {}
-            for name in variables:
+            for name, variable in variables.items():
                 series_range = coverage["ranges"][name]
                 values = series_range["values"]
                 shape = series_range["shape"]
@@ -280,43 +540,29 @@ class XredsClient:
                            for value in values)
                 ):
                     raise ValueError(f"Expected one scalar per timestamp for {name}")
-                variable = self._variable(dataset_id, name, raw["data_vars"][name])
                 parameter = coverage.get("parameters", {}).get(name, {})
                 symbol = parameter.get("unit", {}).get("symbol")
                 if isinstance(symbol, dict):
                     symbol = symbol.get("value")
                 series[name] = {
-                    "values": values,
+                    "values": [values[index] for index in included],
                     "units": variable["units"] or symbol,
                     "datum": variable["datum"] or parameter.get(self.datum_field) or parameter.get("datum"),
                 }
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
             raise SelectionError(f"XREDS returned an unusable CoverageJSON point series for {dataset_id}. {exc}") from exc
 
-        result = {
-            "status": "ok" if timestamps else "empty",
-            "dataset_id": dataset_id,
-            "variable_ids": variables,
-            "station_id": station_id,
-            "requested_coordinates": requested.model_dump(),
-            "sampled_coordinates": sampled.model_dump(),
-            "timestamps": timestamps,
+        return {
+            "reported_coordinates": sampled,
+            "timestamps": [timestamps[index] for index in included],
             "series": series,
+            "level": vertical[0] if vertical else None,
+            "vertical_reference": next(
+                (ref.get("system") for ref in domain.get("referencing", []) if "z" in ref.get("coordinates", [])),
+                None,
+            ),
+            "mesh_node": coverage_field(coverage, "mesh_node"),
+            "interpolation_method": coverage_field(coverage, "interpolation_method"),
+            "backend_reason": coverage_field(coverage, "coverage_reason"),
+            "run_metadata": run_metadata(coverage),
         }
-        if mapped is not None:
-            result["gauge_distance_m"] = distance_m(requested, sampled)
-        if vertical:
-            result["elevation"] = {
-                "requested": depth,
-                "sampled": vertical[0],
-                "reference": next(
-                    (ref.get("system") for ref in domain.get("referencing", []) if "z" in ref.get("coordinates", [])),
-                    None,
-                ),
-            }
-        metadata = {source: fields for source, fields in (
-            ("dataset", run_metadata(raw)), ("coverage", run_metadata(coverage)),
-        ) if fields}
-        if metadata:
-            result["metadata"] = metadata
-        return result

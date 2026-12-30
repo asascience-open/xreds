@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -15,7 +16,14 @@ from pydantic import Field, TypeAdapter
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from client import DEFAULT_BASE_URL, Coordinates, XredsClient
+from client import DEFAULT_BASE_URL, XredsClient
+from selection import Coordinates, RelativeWindow, Vertical
+
+
+Location = Annotated[str | Coordinates, Field(description="A NOAA CO-OPS station ID string or a {lat, lon} object.")]
+Start = Annotated[str | None, Field(description="Inclusive ISO 8601 start with UTC offset. Omit for relative_window.")]
+End = Annotated[str | None, Field(description="Inclusive ISO 8601 end with UTC offset. Omit for relative_window.")]
+Depth = Annotated[float | None, Field(description="WMS elevation in native units. Omit for vertical='surface'.")]
 
 
 def create_server(client: XredsClient, host: str = "127.0.0.1", port: int = 8091) -> FastMCP:
@@ -45,18 +53,47 @@ def create_server(client: XredsClient, host: str = "127.0.0.1", port: int = 8091
         return await to_thread.run_sync(client.find_variables, query, dataset_id)
 
     @server.tool(annotations=read_only)
+    async def find_datasets(
+        query: str,
+        location: Location,
+        start: Start = None,
+        end: End = None,
+        depth: Depth = None,
+        vertical: Vertical | None = None,
+        datum: str | None = None,
+        relative_window: RelativeWindow | None = None,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Find model layers for a variable, point, and window. Supply start/end or relative_window.
+
+        Results include time ranges, vertical options, and coverage evidence. A confirmed
+        sample verifies one advertised time. Unknown coverage can be checked with get_point_series.
+        Use dataset_id to restrict discovery and datum to require an explicit datum match.
+        """
+        return await to_thread.run_sync(partial(
+            client.find_datasets, query, location, start, end, depth, vertical=vertical,
+            datum=datum, relative_window=relative_window, dataset_id=dataset_id,
+        ))
+
+    @server.tool(annotations=read_only)
     async def get_point_series(
         dataset_id: str,
-        variables: Annotated[list[str], Field(description="Native variable IDs from find_variables.", min_length=1)],
-        location: Annotated[str | Coordinates, Field(description="A NOAA CO-OPS station ID string or a {lat, lon} object.")],
-        start: Annotated[str, Field(description="Inclusive start timestamp in ISO 8601 with UTC offset.")],
-        end: Annotated[str, Field(description="Inclusive end timestamp in ISO 8601 with UTC offset.")],
-        depth: Annotated[float | None, Field(
-            description="WMS elevation in native vertical units, such as negative sigma for SSCOFS temperature."
-        )] = None,
+        variables: Annotated[list[str], Field(description="Native variable IDs from find_datasets or find_variables.", min_length=1)],
+        location: Location,
+        start: Start = None,
+        end: End = None,
+        depth: Depth = None,
+        vertical: Vertical | None = None,
+        relative_window: RelativeWindow | None = None,
     ) -> dict[str, Any]:
-        """Retrieve a point time series. An empty response has status 'empty'."""
-        return await to_thread.run_sync(client.get_point_series, dataset_id, variables, location, start, end, depth)
+        """Retrieve a point series with resolved and returned UTC ranges and empty/partial coverage reasons.
+
+        Supply start/end or relative_window. Select vertical='surface' or numeric depth in native units.
+        """
+        return await to_thread.run_sync(partial(
+            client.get_point_series, dataset_id, variables, location, start, end, depth,
+            vertical=vertical, relative_window=relative_window,
+        ))
 
     return server
 
@@ -80,7 +117,11 @@ def main() -> None:
     with httpx.Client(timeout=60) as http:
         client = XredsClient(
             http,
-            base_url=os.environ.get("XREDS_BASE_URL", DEFAULT_BASE_URL),
+            base_url=(
+                os.environ.get("XREDS_BASE_URL")
+                or os.environ.get("XREDS_DEFAULT_BASE_URL")
+                or DEFAULT_BASE_URL
+            ),
             datum_field=os.environ.get("XREDS_MCP_DATUM_FIELD", "vertical_datum"),
             station_points=station_points,
         )
