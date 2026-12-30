@@ -84,7 +84,7 @@ The manifests in [`k8s/`](k8s/) create the `xreds-mcp` Deployment and `xreds-mcp
 mcp_image=registry.example.org/xreds-mcp:release-tag
 mcp_namespace=default
 mcp_host=mcp.example.org
-docker tag xreds-mcp:local "$mcp_image"
+docker build -t "$mcp_image" mcp
 docker push "$mcp_image"
 
 kubectl -n "$mcp_namespace" create configmap xreds-mcp-config \
@@ -108,6 +108,22 @@ In your ingress repository, route your public MCP URL to `xreds-mcp-service:8091
 
 The MCP transport validates the `Host` and, when present, `Origin` headers. Set `XREDS_MCP_ALLOWED_HOSTS` to the comma-separated Host values the application will receive. Loopback hosts are already allowed for local clients and port forwards. If a client sends an `Origin` header, add the exact trusted origin, including scheme, to `XREDS_MCP_ALLOWED_ORIGINS`. These allowlists validate request headers. Client authentication is handled by ingress.
 
+## Distribute the MCP connection and skill
+
+Deploy the MCP server using the Kubernetes steps above or your own HTTPS ingress. Use the full URL for the MCP protocol route when packaging the plugin. The MCP ingress URL is the address clients connect to, while `XREDS_BASE_URL` is the upstream data API the MCP server queries.
+
+From the repository root, replace the example URL with your live MCP endpoint and build the plugin ZIP. The packager copies the repository's current `xreds-point-series` skill into the archive alongside the remote connection configuration.
+
+```sh
+python3 mcp/package_plugin.py --url https://mcp.example.org/mcp --version 0.1.0
+```
+
+The default output is `dist/xreds-mcp.zip`. For an ingress that uses OAuth, add `--auth-file path/to/public-auth.json`. Pass the public `auth` object described in the packaging guide, including the authorization URL, token URL, and client mode. Add any client secret through the plugin portal. The default package declares `auth.type: none` for endpoints that accept anonymous requests. [MCP authentication configuration](https://developers.openai.com/plugins/build/plugins#configure-mcp-authentication)
+
+Upload the ZIP through [OpenAI Platform Plugins](https://platform.openai.com/plugins) to create a draft. Connect and verify the deployed MCP endpoint in the draft, then install the plugin to make both the connection and the skill available to agents. For directory distribution, complete review and publish from the portal. [Plugin upload and review](https://developers.openai.com/plugins/deploy/submission)
+
+The MCP server also names the skill in its initialization instructions. Clients configured with the URL alone can use the tools and this workflow hint. Installing the plugin gives them the skill itself. Rebuild the ZIP with an updated version when you release a changed skill or MCP URL.
+
 ## Discover variables
 
 Call `find_variables` with these arguments. Omit `dataset_id` to search the catalog. A catalog search lists datasets whose metadata could not be read in `unavailable_datasets`.
@@ -127,7 +143,7 @@ Use `find_datasets` to match a variable query against the catalog and check cand
 
 Each candidate lists native `variable_ids` with per-variable `available_time_range`, its metadata source, `requested_time_range`, `vertical_selections`, and `coverage_status`. Check `unavailable_metadata` and `metadata_error` on the variable and `unavailable_datasets` on the search result. A dataset-level time range provides the model's time bounds when layer timestamps are unavailable. Its availability at an individual point remains unknown until sampled.
 
-Discovery checks advertised bounds and time or level metadata. When an advertised time falls within the window, it probes the newest such time for each viable layer. `sample_confirmed` means that probe returned a value. Use `get_point_series` to check the full window. `partial` means the probe returned a value and the window extends beyond the advertised time range. `uncovered` gives a known reason such as `out_of_domain`, `no_samples_in_window`, or `unsupported_vertical`. `unknown` includes an empty probe inside the advertised bounds or missing metadata. Candidate datasets are ordered by their best variable's coverage status, then by variable match order.
+Discovery uses advertised bounds, time, and vertical metadata. `uncovered` gives a known reason such as `out_of_domain`, `no_samples_in_window`, or `unsupported_vertical`. `unknown` means point coverage remains unverified, including when the location is within the advertised bounds. Candidates with at least one viable or unverified layer appear before datasets ruled out by metadata. Use `get_point_series` to verify samples for viable candidates.
 
 ## Retrieve a point series
 
@@ -184,7 +200,9 @@ Call `find_datasets` with the following arguments, then repeat with Tacoma (`944
 }
 ```
 
-For each station, call `get_point_series` with the same dataset, location, window and vertical selection. Replace `query` with `"variables": ["temp"]`. At the Seattle gauge, discovery returned `unknown` and retrieval returned zero samples with `reason: "unknown"`. The point was within the advertised bounding box and WMS supplied no mesh-domain diagnostic. At Tacoma, discovery confirmed a sample and retrieval returned 24 hourly samples at approximately −0.01581 sigma. The checks used the gauge coordinates directly and WMS reported no mesh node or interpolation method. Use a vetted station map if a nearby model sampling point is appropriate to your analysis.
+For each station, call `get_point_series` with the same dataset, location, window and vertical selection. Replace `query` with `"variables": ["temp"]`. Both gauges are within the advertised bounding box. At Seattle, retrieval returned zero samples with `reason: "unknown"` because WMS supplied no mesh-domain diagnostic. At Tacoma, retrieval returned 24 hourly samples at approximately −0.01581 sigma. The checks used the gauge coordinates directly and WMS reported no mesh node or interpolation method. Use a vetted station map if a nearby model sampling point is appropriate to your analysis.
+
+In Codex, run [the repository skill](../.agents/skills/xreds-point-series/SKILL.md) with a prompt such as `$xreds-point-series Compare the last 24 hours of SSCOFS surface temperature at Seattle and Tacoma.` The skill uses the configured XREDS MCP connection.
 
 ## Verification
 

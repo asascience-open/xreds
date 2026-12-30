@@ -69,7 +69,9 @@ class StreamableHttpTests(unittest.IsolatedAsyncioTestCase):
                 "clientInfo": {"name": "test", "version": "1"},
             })
             self.assertEqual(initialize.status_code, 200, initialize.text)
-            self.assertEqual(initialize.json()["result"]["serverInfo"]["name"], "XREDS")
+            session = initialize.json()["result"]
+            self.assertEqual(session["serverInfo"]["name"], "XREDS")
+            self.assertIn("xreds-point-series", session["instructions"])
             self.assertNotIn("mcp-session-id", initialize.headers)
 
             tools = (await self.rpc(http, "tools/list")).json()["result"]["tools"]

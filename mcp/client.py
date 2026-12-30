@@ -14,7 +14,6 @@ from selection import (
 
 DEFAULT_BASE_URL = "https://cloud.data.ioos.us/xreds"
 COOPS_STATIONS = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations"
-COVERAGE_ORDER = {"sample_confirmed": 0, "partial": 1, "unknown": 2, "uncovered": 3}
 
 
 def dataset_path(dataset_id: str) -> str:
@@ -309,23 +308,23 @@ class XredsClient:
             layers = {match["variable_id"]: self._layer_info(wms, match["variable_id"]) for match in matches}
             fallback = self._dataset_time_range(path) if any(layer["times"] is None for layer in layers.values()) else None
             variables = [
-                self._dataset_variable(wms, match, layers[match["variable_id"]], target, window,
-                                       relative_window, fallback, depth, vertical)
+                self._dataset_variable(match, layers[match["variable_id"]], target, window,
+                                       relative_window, fallback, depth)
                 for match in matches
             ]
-            best = min((variable["coverage_status"] for variable in variables), key=COVERAGE_ORDER.__getitem__)
+            uncovered = all(variable["coverage_status"] == "uncovered" for variable in variables)
             return {
                 "dataset_id": identifier,
                 "variable_ids": [match["variable_id"] for match in matches],
                 "wms_query_coordinates": target.model_dump(),
                 "station_mapping_used": mapped,
-                "coverage_status": best,
+                "coverage_status": "uncovered" if uncovered else "unknown",
                 "variables": variables,
             }
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             datasets = list(pool.map(candidate, grouped.items()))
-        datasets.sort(key=lambda item: COVERAGE_ORDER[item["coverage_status"]])
+        datasets.sort(key=lambda item: item["coverage_status"] == "uncovered")
         return {
             "station_id": station_id,
             "requested_coordinates": requested.model_dump(),
@@ -336,17 +335,23 @@ class XredsClient:
         }
 
     def _dataset_variable(
-        self, wms: str, match: dict, layer: dict, target: Coordinates, window: TimeRange | None,
+        self, match: dict, layer: dict, target: Coordinates, window: TimeRange | None,
         relative_window: RelativeWindow | None, fallback: TimeRange | None, depth: float | None,
-        vertical: Vertical | None,
     ) -> dict:
-        name = match["variable_id"]
         times = layer["times"]
         available = advertised_range(times, fallback)
         if window is None and available is not None:
             window = relative_bounds(relative_window, available[1])
         outside = outside_bounds(layer["details"], target)
         options = layer["vertical"]
+        reason = "unknown"
+        if outside:
+            reason = "out_of_domain"
+        elif window is not None and no_samples(window, times, available):
+            reason = "no_samples_in_window"
+        elif depth is not None and options is not None and (not options["levels"] or not supports_depth(options, depth)):
+            reason = "unsupported_vertical"
+
         unavailable = [
             field for field, missing in (
                 ("spatial_bounds", outside is None), ("wms_timesteps", times is None),
@@ -362,42 +367,12 @@ class XredsClient:
             "vertical_selections": options,
             "spatial_bounds": layer["details"].get("bbox") if outside is not None else None,
             "spatial_status": "unknown" if outside is None else "outside_bounds" if outside else "within_bounds",
-            "coverage_status": "unknown",
-            "reason": "unknown",
+            "coverage_status": "unknown" if reason == "unknown" else "uncovered",
+            "reason": reason,
             "unavailable_metadata": unavailable,
         }
         if layer["error"]:
             result["metadata_error"] = layer["error"]
-        if outside:
-            return {**result, "coverage_status": "uncovered", "reason": "out_of_domain"}
-        if window is None:
-            return result
-        if no_samples(window, times, available):
-            return {**result, "coverage_status": "uncovered", "reason": "no_samples_in_window"}
-        if options is None and (depth is not None or vertical is not None):
-            return result
-        if vertical == "surface" and options["levels"] and options["surface"] is None:
-            return result
-        if depth is not None and (not options["levels"] or not supports_depth(options, depth)):
-            return {**result, "coverage_status": "uncovered", "reason": "unsupported_vertical"}
-
-        if not times:
-            return result
-        probe = next((value for value in reversed(times) if window[0] <= value <= window[1]), None)
-        if probe is None:
-            return result
-        elevation = self._selected_elevation({name: layer}, depth, vertical)
-        result["probe_time"] = utc_string(probe)
-        try:
-            response = self._point_series(wms, match["dataset_id"], {name: match}, target, (probe, probe), elevation)
-        except SelectionError as exc:
-            return {**result, "probe_error": str(exc)}
-        if any(value is not None for value in response["series"][name]["values"]):
-            if window[0] < available[0] or window[1] > available[1]:
-                return {**result, "coverage_status": "partial", "reason": "partial_coverage"}
-            return {**result, "coverage_status": "sample_confirmed", "reason": None}
-        if response["backend_reason"] == "out_of_domain":
-            return {**result, "coverage_status": "uncovered", "reason": "out_of_domain"}
         return result
 
     def get_point_series(

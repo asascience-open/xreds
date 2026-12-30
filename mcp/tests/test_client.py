@@ -103,7 +103,6 @@ def point_coverage(timestamps, values, *, variable="zeta", level=None, metadata=
 
 class DatasetDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.probes = []
         self.stations = []
         catalog = ["no-metadata", "outside", "no-times", "matches", "no-depth", "missing-layer", "wrong-datum"]
 
@@ -122,21 +121,16 @@ class DatasetDiscoveryTests(unittest.TestCase):
                 return httpx.Response(200, json={"data_vars": {"zeta": variable("Water Surface Elevation", WATER_LEVEL, datum=datum)}})
             if operation == "subset_support":
                 return httpx.Response(200, json={"min_time": START, "max_time": END})
-            if request.url.params["request"] == "GetMetadata":
-                if dataset == "missing-layer":
-                    return httpx.Response(503)
-                return httpx.Response(200, json={
-                    "layerName": "zeta",
-                    "bbox": [-100, 40, -90, 52] if dataset == "outside" else [-129, 44, -121, 52],
-                    "timesteps": [] if dataset == "no-times" else [START, MIDDLE, END],
-                    "elevation": None if dataset == "no-depth" else [-0.06, -0.01581],
-                    "elevation_positive": "up", "elevation_units": "sigma",
-                })
-            if dataset == "no-depth":
-                return httpx.Response(200, json=point_coverage([], []))
-            self.assertEqual(dataset, "matches")
-            self.probes.append(dict(request.url.params))
-            return httpx.Response(200, json=point_coverage([END], [1.0], level=-0.01581))
+            self.assertEqual(request.url.params["request"], "GetMetadata")
+            if dataset == "missing-layer":
+                return httpx.Response(503)
+            return httpx.Response(200, json={
+                "layerName": "zeta",
+                "bbox": [-100, 40, -90, 52] if dataset == "outside" else [-129, 44, -121, 52],
+                "timesteps": [] if dataset == "no-times" else [START, MIDDLE, END],
+                "elevation": None if dataset == "no-depth" else [-0.06, -0.01581],
+                "elevation_positive": "up", "elevation_units": "sigma",
+            })
 
         http = self.enterContext(httpx.Client(transport=httpx.MockTransport(handle)))
         self.client = XredsClient(http, BASE_URL, station_points={"matches": {"9447130": POINT}})
@@ -149,7 +143,7 @@ class DatasetDiscoveryTests(unittest.TestCase):
         self.assertIn("no-metadata", result["unavailable_datasets"])
         self.assertEqual(len(self.stations), 1)
         candidate = indexed["matches"]
-        self.assertEqual(candidate["coverage_status"], "sample_confirmed")
+        self.assertEqual(candidate["coverage_status"], "unknown")
         self.assertEqual(candidate["variable_ids"], ["zeta"])
         self.assertTrue(candidate["station_mapping_used"])
         self.assertEqual(candidate["wms_query_coordinates"], POINT.model_dump())
@@ -163,8 +157,6 @@ class DatasetDiscoveryTests(unittest.TestCase):
         self.assertEqual(missing["time_range_source"], "dataset")
         self.assertIn("vertical_selections", missing["unavailable_metadata"])
         self.assertIn("wms_timesteps", missing["unavailable_metadata"])
-        self.assertEqual(self.probes[0]["time"], f"{END}/{END}")
-        self.assertEqual(self.probes[0]["elevation"], "-0.01581")
 
     def test_latest_window_and_rejection_of_numeric_depth_in_surface_only_layer(self):
         latest = RelativeWindow(hours=1, end_at="latest")
@@ -172,7 +164,6 @@ class DatasetDiscoveryTests(unittest.TestCase):
         layer = result["candidates"][0]["variables"][0]
         self.assertEqual(layer["reason"], "unsupported_vertical")
         self.assertEqual(layer["requested_time_range"], {"start": "2026-12-28T13:00:00Z", "end": END})
-        self.assertEqual(self.probes, [])
 
 
 class SeriesTests(unittest.TestCase):

@@ -36,6 +36,11 @@ def create_server(client: XredsClient, host: str = "127.0.0.1", port: int = 8091
     server = FastMCP(
         "XREDS", host=host, port=port, streamable_http_path="/mcp",
         stateless_http=True, json_response=True, transport_security=security,
+        instructions=(
+            "For model point-series requests, use the xreds-point-series skill when available. "
+            "Use find_datasets to screen model layers by metadata, then get_point_series "
+            "to verify and retrieve samples. Report unknown coverage when the backend cannot establish a cause."
+        ),
     )
     read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 
@@ -66,9 +71,9 @@ def create_server(client: XredsClient, host: str = "127.0.0.1", port: int = 8091
     ) -> dict[str, Any]:
         """Find model layers for a variable, point, and window. Supply start/end or relative_window.
 
-        Results include time ranges, vertical options, and coverage evidence. A confirmed
-        sample verifies one advertised time. Unknown coverage can be checked with get_point_series.
-        Use dataset_id to restrict discovery and datum to require an explicit datum match.
+        Results include advertised time ranges, vertical options, and known coverage exclusions.
+        Use get_point_series to verify samples, dataset_id to restrict discovery, and datum to
+        require an explicit datum match.
         """
         return await to_thread.run_sync(partial(
             client.find_datasets, query, location, start, end, depth, vertical=vertical,
