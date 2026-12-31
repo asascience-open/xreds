@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: xreds-mcp-service
+  labels:
+    app: xreds-mcp
+spec:
+  type: ClusterIP
+  selector:
+    app: xreds-mcp
+  ports:
+    - name: http
+      port: 8091
+      targetPort: http

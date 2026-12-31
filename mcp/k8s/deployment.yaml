@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xreds-mcp
+  labels:
+    app: xreds-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xreds-mcp
+  template:
+    metadata:
+      labels:
+        app: xreds-mcp
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: xreds-mcp
+          image: xreds-mcp:local
+          ports:
+            - name: http
+              containerPort: 8091
+          env:
+            - name: XREDS_DEFAULT_BASE_URL
+              value: http://xreds-service:8090
+          envFrom:
+            - configMapRef:
+                name: xreds-mcp-config
+                optional: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

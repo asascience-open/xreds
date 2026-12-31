@@ -17,3 +17,11 @@ services:
       - PORT=8090
       - DATASETS_MAPPING_FILE=/opt/xreds/datasets/datasets.json
       - EXPORT_THRESHOLD=600
+  xreds-mcp:
+    profiles: [mcp]
+    build: ./mcp
+    ports:
+      - "127.0.0.1:8091:8091"
+    environment:
+      XREDS_DEFAULT_BASE_URL: http://xreds:8090
+      XREDS_BASE_URL: "${XREDS_BASE_URL:-}"
