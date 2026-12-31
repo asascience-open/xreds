@@ -5,7 +5,10 @@ from datetime import UTC, datetime
 from urllib.parse import quote
 
 import httpx
-from discovery import FREE_TEXT_SCORE, candidate_standards, canonical_datum, datum_matches, match_score, normalize, split_query
+from discovery import (
+    FREE_TEXT_SCORE, RELATED_STANDARD_SCORE, candidate_standards, canonical_datum,
+    datum_matches, match_score, normalize, split_query,
+)
 from selection import (
     Coordinates, RelativeWindow, SelectionError, TimeRange, Vertical, instant, outside_bounds,
     relative_bounds, resolve_window, supports_depth, time_range_json, utc_string, vertical_options,
@@ -162,6 +165,7 @@ class XredsClient:
 
     def _find_variables(
         self, query: str, dataset_id: str | None, datum: str | None = None, *, report_unavailable: bool = False,
+        include_free_text_matches: bool = False,
     ) -> dict:
         term, query_datum = split_query(query)
         if datum is not None:
@@ -190,7 +194,10 @@ class XredsClient:
                     continue
                 score = match_score(term, variable, candidates)
                 if score:
-                    result.append({**variable, "score": score})
+                    variable["score"] = score
+                    if score == RELATED_STANDARD_SCORE:
+                        variable["match_type"] = "related_standard_name"
+                    result.append(variable)
             return result
 
         if dataset_id is not None and not report_unavailable:
@@ -209,7 +216,7 @@ class XredsClient:
 
         matches.sort(key=lambda item: (-item["score"], item["dataset_id"], item["variable_id"]))
         # Vocabulary descriptions can mention related phenomena incidentally.
-        if matches and matches[0]["score"] > FREE_TEXT_SCORE:
+        if not include_free_text_matches and matches and matches[0]["score"] > FREE_TEXT_SCORE:
             matches = [match for match in matches if match["score"] > FREE_TEXT_SCORE]
         return {"matches": matches, "datum_qualifier": datum, "unavailable_datasets": unavailable}
 
@@ -295,7 +302,9 @@ class XredsClient:
         validate_vertical(depth, vertical)
         station_id = location if isinstance(location, str) else None
         requested = self._station_location(station_id) if station_id is not None else location
-        discovery = self._find_variables(query, dataset_id, datum, report_unavailable=True)
+        discovery = self._find_variables(
+            query, dataset_id, datum, report_unavailable=True, include_free_text_matches=True,
+        )
         grouped = {}
         for match in discovery["matches"]:
             grouped.setdefault(match["dataset_id"], []).append(match)
@@ -312,18 +321,37 @@ class XredsClient:
                                        relative_window, fallback, depth)
                 for match in matches
             ]
-            uncovered = all(variable["coverage_status"] == "uncovered" for variable in variables)
             return {
                 "dataset_id": identifier,
-                "variable_ids": [match["variable_id"] for match in matches],
                 "wms_query_coordinates": target.model_dump(),
                 "station_mapping_used": mapped,
-                "coverage_status": "uncovered" if uncovered else "unknown",
                 "variables": variables,
             }
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            datasets = list(pool.map(candidate, grouped.items()))
+            screened = list(pool.map(candidate, grouped.items()))
+
+        # An out-of-bounds match must not suppress weaker matches near the request point.
+        spatial_groups_with_strong_matches = {
+            variable["spatial_status"]
+            for dataset in screened for variable in dataset["variables"]
+            if variable["score"] > FREE_TEXT_SCORE
+        }
+        datasets = []
+        for dataset in screened:
+            variables = [
+                variable for variable in dataset["variables"]
+                if variable["score"] > FREE_TEXT_SCORE
+                or variable["spatial_status"] not in spatial_groups_with_strong_matches
+            ]
+            if variables:
+                uncovered = all(variable["coverage_status"] == "uncovered" for variable in variables)
+                datasets.append({
+                    **dataset,
+                    "variables": variables,
+                    "variable_ids": [variable["variable_id"] for variable in variables],
+                    "coverage_status": "uncovered" if uncovered else "unknown",
+                })
         datasets.sort(key=lambda item: item["coverage_status"] == "uncovered")
         return {
             "station_id": station_id,

@@ -5,6 +5,7 @@ from standard_knowledge import StandardsLibrary
 
 
 FREE_TEXT_SCORE = 40
+RELATED_STANDARD_SCORE = 74
 DATUM_ALIASES = {
     "mllw": ("mean lower low water",),
     "mlw": ("mean low water",),
@@ -31,6 +32,7 @@ DATUM_QUALIFIER = re.compile(
 TERM_EQUIVALENTS = {
     "water level": ("sea surface height", "water surface height", "water surface elevation"),
 }
+WATER_TEMPERATURE_TERMS = {"water temperature", "sea water temperature", "seawater temperature"}
 
 
 def normalize(value: str) -> str:
@@ -94,14 +96,17 @@ def candidate_standards(term: str) -> dict[str, int]:
 def match_score(term: str, variable: dict, candidates: dict[str, int]) -> int:
     native = normalize(variable["variable_id"])
     standard = variable["standard_name"] or ""
+    standard_name = normalize(standard)
     label = normalize(variable["long_name"] or "")
     if term == native:
         return 100
-    if term == normalize(standard):
+    if term == standard_name:
         return 95
+    if term in WATER_TEMPERATURE_TERMS and standard_name == "sea water potential temperature":
+        return RELATED_STANDARD_SCORE
     if term == label:
         return 90
-    names = (native, label, normalize(standard))
+    names = (native, label, standard_name)
     if any(f" {term} " in f" {name} " for name in names):
         return 80
     if any(f" {alias} " in f" {name} " for alias in TERM_EQUIVALENTS.get(term, ()) for name in names):

@@ -141,6 +141,8 @@ Results include dataset and native variable IDs, CF standard name, long name, un
 
 Use `find_datasets` to match a variable query against the catalog and check candidate datasets. `location` accepts a NOAA CO-OPS station ID string or a `{lat, lon}` object. Pass `start` and `end` or `relative_window`. You can restrict the search with `dataset_id`, require an explicit `datum`, or check a vertical selection with `vertical: "surface"` or a numeric `depth` in the model's native units.
 
+Dataset discovery checks advertised geographic bounds before suppressing weaker vocabulary matches. For generic sea-water temperature queries, a potential-temperature layer can appear with `match_type: "related_standard_name"` and its original `standard_name` of `sea_water_potential_temperature`.
+
 Each candidate lists native `variable_ids` with per-variable `available_time_range`, its metadata source, `requested_time_range`, `vertical_selections`, and `coverage_status`. Check `unavailable_metadata` and `metadata_error` on the variable and `unavailable_datasets` on the search result. A dataset-level time range provides the model's time bounds when layer timestamps are unavailable. Its availability at an individual point remains unknown until sampled.
 
 Discovery uses advertised bounds, time, and vertical metadata. `uncovered` gives a known reason such as `out_of_domain`, `no_samples_in_window`, or `unsupported_vertical`. `unknown` means point coverage remains unverified, including when the location is within the advertised bounds. Candidates with at least one viable or unverified layer appear before datasets ruled out by metadata. Use `get_point_series` to verify samples for viable candidates.

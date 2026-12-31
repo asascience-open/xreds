@@ -165,6 +165,55 @@ class DatasetDiscoveryTests(unittest.TestCase):
         self.assertEqual(layer["reason"], "unsupported_vertical")
         self.assertEqual(layer["requested_time_range"], {"start": "2026-12-28T13:00:00Z", "end": END})
 
+    def test_yorktown_temperature_discovery_screens_location_before_pruning(self):
+        potential_temperature = "sea_water_potential_temperature"
+        salinity = "sea_water_salinity"
+        cbofs_variables = {
+            "temp": variable("Temperature", potential_temperature, units="degrees_C"),
+            "salinity": variable("Salinity", salinity),
+        }
+        datasets = {
+            "sscofs_zarr3": {"temp": variable("Sea water temperature", "sea_water_temperature")},
+            "cbofs_zarr3": cbofs_variables,
+            "chesapeake-other": {"sst": variable("Subskin temperature", "sea_surface_subskin_temperature")},
+        }
+        yorktown = Coordinates(lat=37.23, lon=-76.48)
+
+        def handle(request):
+            path = request.url.path
+            if path == "/other-xpublish/datasets":
+                return httpx.Response(200, json=list(datasets))
+            _, _, dataset, operation = path.strip("/").split("/")
+            if operation == "dict":
+                return httpx.Response(200, json={"data_vars": datasets[dataset]})
+            self.assertEqual(request.url.params["request"], "GetMetadata")
+            layer = request.url.params["layerName"]
+            self.assertIn(layer, datasets[dataset])
+            bounds = [-129, 44, -121, 52] if dataset == "sscofs_zarr3" else [-77, 36, -75, 39]
+            return httpx.Response(200, json={"layerName": layer, "bbox": bounds, "timesteps": [START, END]})
+
+        http = self.enterContext(httpx.Client(transport=httpx.MockTransport(handle)))
+        client = XredsClient(http, BASE_URL)
+        with patch("client.candidate_standards", return_value={
+            potential_temperature: 40, salinity: 40, "sea_surface_subskin_temperature": 40,
+        }):
+            results = client.find_datasets("sea water temperature", yorktown, START, END)["candidates"]
+            self.assertEqual([item["dataset_id"] for item in results], ["cbofs_zarr3", "sscofs_zarr3"])
+            self.assertEqual(results[0]["variable_ids"], ["temp"])
+            match = results[0]["variables"][0]
+            self.assertEqual(match["standard_name"], potential_temperature)
+            self.assertEqual(match["match_type"], "related_standard_name")
+            self.assertEqual(match["spatial_status"], "within_bounds")
+            self.assertEqual(results[1]["variables"][0]["reason"], "out_of_domain")
+
+            del datasets["cbofs_zarr3"]
+            results = client.find_datasets("sea water temperature", yorktown, START, END)["candidates"]
+            self.assertEqual([item["dataset_id"] for item in results], ["chesapeake-other", "sscofs_zarr3"])
+            self.assertEqual(results[0]["variable_ids"], ["sst"])
+            self.assertEqual(results[0]["variables"][0]["score"], 40)
+            self.assertEqual([match["dataset_id"] for match in client.find_variables("sea water temperature")["matches"]],
+                             ["sscofs_zarr3"])
+
 
 class SeriesTests(unittest.TestCase):
     def client(self, timestamps, values, *, status_code=200, station_points=None,
