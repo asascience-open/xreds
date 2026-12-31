@@ -387,7 +387,8 @@ class XredsClient:
         vertical: Vertical | None = None,
         relative_window: RelativeWindow | None = None,
     ) -> dict:
-        window = resolve_window(start, end, relative_window, datetime.now(UTC))
+        request_time = datetime.now(UTC)
+        window = resolve_window(start, end, relative_window, request_time)
         validate_vertical(depth, vertical)
         if not variables or len(variables) != len(set(variables)) or any("," in item for item in variables):
             raise SelectionError("Supply a nonempty list of distinct native variable IDs.")
@@ -432,9 +433,15 @@ class XredsClient:
             "wms_reported_coordinates": response["reported_coordinates"].model_dump(),
             "mesh_node": response["mesh_node"],
             "interpolation_method": response["interpolation_method"],
+            "request_time": utc_string(request_time),
+            "time_anchor": {
+                "mode": relative_window.end_at if relative_window is not None else "explicit",
+                "timestamp": utc_string(window[1]),
+            },
             "requested_time_range": time_range_json(window),
             "returned_time_range": time_range_json((min(actual), max(actual))) if actual else None,
             "timestamps": timestamps,
+            "future_timestamps": [source for source, time in zip(timestamps, actual) if time > request_time],
             "series": response["series"],
         }
         if mapped:

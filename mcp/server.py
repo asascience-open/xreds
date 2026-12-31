@@ -93,6 +93,7 @@ def create_server(client: XredsClient, host: str = "127.0.0.1", port: int = 8091
     ) -> dict[str, Any]:
         """Retrieve a point series with resolved and returned UTC ranges and empty/partial coverage reasons.
 
+        Results include the resolved time anchor and model timestamps later than the request's UTC time.
         Supply start/end or relative_window. Select vertical='surface' or numeric depth in native units.
         """
         return await to_thread.run_sync(partial(

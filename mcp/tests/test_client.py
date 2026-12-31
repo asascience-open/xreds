@@ -210,6 +210,7 @@ class SeriesTests(unittest.TestCase):
         self.assertEqual(result["requested_time_range"], {"start": START, "end": END})
         self.assertIsNone(result["returned_time_range"])
         self.assertEqual(result["timestamps"], [])
+        self.assertEqual(result["future_timestamps"], [])
         self.assertEqual(result["series"]["zeta"], {"values": [], "units": "m", "datum": None})
         self.assertNotIn("metadata", result)
 
@@ -286,7 +287,30 @@ class SeriesTests(unittest.TestCase):
                     client = self.client([END], [2.0], details={"timesteps": [START, MIDDLE, END]}, window=window)
                     result = client.get_point_series(DATASET, ["zeta"], POINT, relative_window=RelativeWindow(hours=24, end_at=mode))
                     self.assertEqual(result["requested_time_range"], dict(zip(("start", "end"), window)))
+                    self.assertEqual(result["time_anchor"], {"mode": mode, "timestamp": window[1]})
+                    self.assertEqual(result["future_timestamps"], [])
                     self.assertEqual(result["status"], "partial")
+
+    def test_future_timestamps_in_mixed_window_preserve_source_times(self):
+        start = "2026-12-30T12:00:00Z"
+        now = "2026-12-31T12:00:00Z"
+        end = "2027-01-02T12:00:00Z"
+        future = "2027-01-02T04:00:00-08:00"
+        timestamps = [start, now, future]
+        values = [9.0, 10.0, 11.0]
+        for selection, mode in (({"relative_window": RelativeWindow(hours=72, end_at="latest")}, "latest"),
+                                ({"start": start, "end": future}, "explicit")):
+            with self.subTest(mode=mode), patch("client.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 31, 12, tzinfo=UTC)
+                client = self.client(timestamps, values, details={"timesteps": timestamps}, window=(start, end))
+                result = client.get_point_series(DATASET, ["zeta"], POINT, **selection)
+                clock.now.assert_called_once_with(UTC)
+                self.assertEqual(result["request_time"], now)
+                self.assertEqual(result["time_anchor"], {"mode": mode, "timestamp": end})
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["timestamps"], timestamps)
+                self.assertEqual(result["future_timestamps"], [future])
+                self.assertEqual(result["series"]["zeta"]["values"], values)
 
     def test_latest_can_use_dataset_range_and_rejects_missing_metadata(self):
         relative = RelativeWindow(hours=2, end_at="latest")

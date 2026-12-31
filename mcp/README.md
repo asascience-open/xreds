@@ -169,6 +169,8 @@ An empty result has `status: "empty"`. The `reason` is `out_of_domain` if WMS re
 
 Both tools accept `"relative_window": {"hours": 24, "end_at": "now"}` for the 24 hours ending at the current UTC time. Use `"end_at": "latest"` to end at the newest advertised time for the selected model layer or layers, with dataset-wide time metadata as a fallback. Discovery resolves `latest` separately per candidate layer. Omit `start` and `end` for a relative request. A 24-hour window includes both endpoints and may contain 25 hourly samples.
 
+Point-series results include `time_anchor` with the window's UTC end timestamp and its `mode` (`now`, `latest`, or `explicit`). `request_time` records the server's UTC clock at the start of retrieval. `future_timestamps` lists returned model-valid times strictly later than `request_time`, using the original strings from `timestamps`. Use that list to identify the future portion of a mixed window. It is empty when the result contains no future timestamps. Run and publication metadata, when available, provide separate provenance.
+
 The client calls WMS `GetTimeseries` in `EPSG:4326` with a longitude-first bounding box extending 0.001° from the target in each direction. It samples `x=1,y=1` on a `3×3` grid and passes the variable IDs as `query_layers` and the interval as `time=start/end`.
 
 Use a seven-digit string such as `"9447130"` as `location` to resolve a NOAA CO-OPS gauge. An optional `XREDS_MCP_STATION_MAP` environment variable points to a JSON file keyed first by dataset ID, then by station ID. Add mappings only for sampling points vetted for that model and use case. The following demonstration uses the Elliott Bay point verified for SSCOFS.
